@@ -1,0 +1,43 @@
+# SwampWorks on Render's free tier.
+# The web service and database are both in oregon so the app uses the internal
+# DATABASE_URL. Free web services spin down after 15 minutes without traffic.
+# Free Postgres expires 30 days after creation, then has a 14-day upgrade
+# window before Render deletes it. It has no backups and no connection pooling.
+# DNS for the custom domains still has to be pointed at this service.
+
+databases:
+  - name: swampworks-db
+    databaseName: swampworks
+    plan: free
+    region: oregon
+    ipAllowList: []
+
+services:
+  - type: web
+    name: swampworks
+    runtime: python
+    plan: free
+    region: oregon
+    rootDir: src
+    buildCommand: bash ../build.sh
+    startCommand: gunicorn swamp_works.wsgi:application --bind 0.0.0.0:$PORT
+    healthCheckPath: /
+    # Declaring the apex makes Render attach www.swampworks.org and redirect it
+    # here. Listing both names would also add the opposite redirect.
+    domains:
+      - swampworks.org
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.9"
+      - key: DEBUG
+        value: "False"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: swampworks-db
+          property: connectionString
+      - key: ADMIN_PASSKEY
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false

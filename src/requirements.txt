@@ -10,7 +10,7 @@ click==8.1.7
 colorama==0.4.6
 cookiecutter==2.6.0
 cssbeautifier==1.15.1
-Django>=5.0.14
+Django>=5.0.14,<6
 django-browser-reload==1.12.1
 django-storages==1.14.4
 djlint==1.36.3
@@ -41,4 +41,7 @@ tqdm==4.67.1
 types-python-dateutil==2.8.19.14
 tzdata==2024.2
 urllib3==2.2.1
-pip freeze | findstr /i pillow
+gunicorn==23.0.0
+whitenoise==6.8.2
+dj-database-url==2.3.0
+Pillow==11.1.0

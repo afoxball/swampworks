@@ -1,13 +1,43 @@
 import calendar
 from datetime import date
+from functools import wraps
 
 from django.conf import settings
 from django.core.mail import send_mail
+from django.db import transaction
+from django.http import Http404
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
+from django.utils import timezone
 
-from .forms import ProjectForm, IdeaForm, MeetingForm, ContactForm
-from .models import Project, Idea, ClubMeeting, Contact
+from .forms import (
+    ProjectForm, ProjectMemberFormSet, ProjectEditForm, EditMemberFormSet,
+    IdeaForm, MeetingForm, ContactForm,
+)
+from .models import Project, ProjectImage, Idea, ClubMeeting, Contact
+
+
+def login_required_to_post(view):
+    """Anyone can view the page, but submitting its form needs a login."""
+    @wraps(view)
+    def wrapper(request, *args, **kwargs):
+        if request.method == 'POST' and not request.user.is_authenticated:
+            return redirect('accounts:login')
+        return view(request, *args, **kwargs)
+    return wrapper
+
+
+def _is_pending_member(request, project):
+    """Someone added to the project's team, while the project is still awaiting approval."""
+    return (
+        request.user.is_authenticated
+        and not project.is_approved
+        and project.members.filter(user=request.user).exists()
+    )
+
+
+def _can_manage(request, project):
+    return _is_admin(request) or _is_pending_member(request, project)
 
 
 def _is_admin(request):
@@ -23,8 +53,9 @@ def _notify_admin_of_new_project(request, project):
         subject='New project submitted for approval',
         message=(
             f"A new project was submitted and is waiting for approval.\n\n"
+            f"Title: {project.title}\n"
             f"Description: {project.description}\n\n"
-            f"Review and approve it here: {review_url}"
+            f"Review, edit and approve it here: {review_url}"
         ),
         from_email=settings.DEFAULT_FROM_EMAIL,
         recipient_list=[settings.ADMIN_EMAIL],
@@ -131,35 +162,106 @@ def about(request):
     return render(request, 'landing_page/about.html')
 
 
+def _save_new_images(project, files):
+    for uploaded in files:
+        ProjectImage.objects.create(project=project, image=uploaded)
+
+
+@login_required_to_post
 def projects(request):
     submitted = False
 
     if request.method == 'POST':
-        # anyone - logged in or not - can submit a project, but it starts unapproved
+        # logged-in members can submit a project, but it starts unapproved
         form = ProjectForm(request.POST, request.FILES)
-        if form.is_valid():
-            project = form.save(commit=False)
-            project.is_approved = False
-            project.save()
+        member_formset = ProjectMemberFormSet(request.POST, instance=Project())
+        if form.is_valid() and member_formset.is_valid():
+            with transaction.atomic():
+                project = form.save(commit=False)
+                project.is_approved = False
+                project.save()
+                _save_new_images(project, form.cleaned_data['new_images'])
+                member_formset.instance = project
+                member_formset.save()
             _notify_admin_of_new_project(request, project)
-            return redirect(reverse('landing_page:projects') + '?submitted=1')
+            return redirect(reverse('landing_page:projects') + '?submitted=1#add-project')
     else:
         form = ProjectForm()
+        member_formset = ProjectMemberFormSet(instance=Project())
         submitted = request.GET.get('submitted') == '1'
 
+    approved = Project.objects.filter(is_approved=True).prefetch_related('images', 'members')
+
+    # projects still awaiting approval are shown only to the people added to them
+    awaiting = Project.objects.none()
+    if request.user.is_authenticated:
+        awaiting = (
+            Project.objects.filter(is_approved=False, members__user=request.user)
+            .distinct()
+            .prefetch_related('images', 'members')
+        )
+
     return render(request, 'landing_page/projects.html', {
-        'projects': Project.objects.filter(is_approved=True),
+        'awaiting_projects': awaiting,
+        'ongoing_projects': approved.filter(status='ongoing'),
+        'completed_projects': approved.filter(status='completed'),
         'form': form,
+        'member_formset': member_formset,
         'submitted': submitted,
     })
 
 
+def project_detail(request, project_id):
+    project = get_object_or_404(
+        Project.objects.prefetch_related('images', 'members'),
+        pk=project_id,
+    )
+    #pending projects can only be viewed by admins and the people added to them
+    can_edit = _can_manage(request, project)
+    if not project.is_approved and not can_edit:
+        raise Http404
+    return render(request, 'landing_page/project_detail.html', {'project': project, 'can_edit': can_edit})
+
+
+def edit_project(request, project_id):
+    project = get_object_or_404(Project, pk=project_id)
+
+    # admins, or the project's own team while it is still awaiting approval
+    if not _can_manage(request, project):
+        return redirect('landing_page:projects')
+
+    back_url = reverse('landing_page:project_detail', args=[project.pk])
+
+    if request.method == 'POST':
+        form = ProjectEditForm(request.POST, request.FILES, instance=project)
+        member_formset = EditMemberFormSet(request.POST, instance=project)
+        if form.is_valid() and member_formset.is_valid():
+            with transaction.atomic():
+                form.save()
+                form.cleaned_data['delete_images'].delete()
+                _save_new_images(project, form.cleaned_data['new_images'])
+                member_formset.save()
+            return redirect(back_url)
+    else:
+        form = ProjectEditForm(instance=project)
+        member_formset = EditMemberFormSet(instance=project)
+
+    return render(request, 'landing_page/edit_project.html', {
+        'project': project,
+        'form': form,
+        'member_formset': member_formset,
+        'back_url': back_url,
+    })
+
+
 def update_project_status(request, project_id):
-    if not _is_admin(request):
+    project = get_object_or_404(Project, pk=project_id)
+
+    # admins, or the project's own team while it is still awaiting approval
+    if not _can_manage(request, project):
         return redirect('landing_page:projects')
 
     if request.method == 'POST':
-        project = get_object_or_404(Project, pk=project_id)
         new_status = request.POST.get('status')
         if new_status in dict(Project.STATUS_CHOICES):
             project.status = new_status
@@ -175,6 +277,8 @@ def approve_project(request, project_id):
     if request.method == 'POST':
         project = get_object_or_404(Project, pk=project_id)
         project.is_approved = True
+        project.admin_approved_by = request.user
+        project.admin_approved_at = timezone.now()
         project.save()
 
     return redirect('dashboard:admin')
@@ -213,6 +317,7 @@ def delete_idea(request, idea_id):
     return redirect('landing_page:ideas')
 
 
+@login_required_to_post
 def ideas(request):
     if request.method == 'POST':
         form = IdeaForm(request.POST)
@@ -257,5 +362,23 @@ def delete_contact(request, contact_id):
         person.delete()
 
     return redirect('landing_page:contact')
+
+
+def edit_contact(request, contact_id):
+    # only admins can edit a contact
+    if not _is_admin(request):
+        return redirect('landing_page:contact')
+
+    person = get_object_or_404(Contact, pk=contact_id)
+
+    if request.method == 'POST':
+        form = ContactForm(request.POST, instance=person)
+        if form.is_valid():
+            form.save()
+            return redirect('landing_page:contact')
+    else:
+        form = ContactForm(instance=person)
+
+    return render(request, 'landing_page/edit_contact.html', {'form': form, 'person': person})
 
 #Add other views here

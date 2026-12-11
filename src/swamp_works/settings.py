@@ -11,8 +11,9 @@ https://docs.djangoproject.com/en/4.1/ref/settings/
 """
 
 import os
-
 from pathlib import Path
+
+import dj_database_url
 from dotenv import load_dotenv
 
 
@@ -27,11 +28,31 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-25(@rn#gehs9i^-a9(v2m2$%bio6&r%%mx@2&=9m9r-wixk)6$')
 ADMIN_PASSKEY = os.environ.get('ADMIN_PASSKEY')
+# Optional. Staff review was removed in landing_page migration 0009.
+# Reading it here keeps a configured STAFF_PASSKEY from being a surprise later.
+STAFF_PASSKEY = os.environ.get('STAFF_PASSKEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'True').lower() != 'false'
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = [
+    'swampworks.org',
+    'www.swampworks.org',
+    'localhost',
+    '127.0.0.1',
+    '[::1]',
+]
+
+RENDER_EXTERNAL_HOSTNAME = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
+if RENDER_EXTERNAL_HOSTNAME:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
+
+CSRF_TRUSTED_ORIGINS = [
+    'https://swampworks.org',
+    'https://www.swampworks.org',
+]
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f'https://{RENDER_EXTERNAL_HOSTNAME}')
 
 
 # Application definition
@@ -51,10 +72,12 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'accounts.middleware.AdminRoleMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -84,27 +107,54 @@ WSGI_APPLICATION = 'swamp_works.wsgi.application'
 # https://docs.djangoproject.com/en/4.1/ref/settings/#databases
 
 
-if DEBUG:
+def _postgres_ssl_required(url):
+    """Use sslmode=require for Render Postgres, and leave local databases alone.
+
+    Internal Render connections support TLS with self-signed certificates, so
+    sslmode=require is the strongest mode that works. verify-full does not.
+    External Render connections require TLS as well. A URL that already sets
+    sslmode is left unchanged.
+    """
+    lowered = url.lower()
+    if not lowered.startswith(('postgres://', 'postgresql://')):
+        return False
+    if 'sslmode=' in lowered:
+        return False
+    if '.render.com' in lowered or '.onrender.com' in lowered:
+        return True
+    # The internal connection string has no public hostname. Render sets
+    # RENDER=true on the service that should use that string.
+    return os.environ.get('RENDER', '').lower() == 'true'
+
+
+database_url = os.environ.get('DATABASE_URL')
+if database_url:
+    use_postgres = database_url.startswith(('postgres://', 'postgresql://'))
+    DATABASES = {
+        'default': dj_database_url.parse(
+            database_url,
+            conn_max_age=600 if use_postgres else 0,
+            conn_health_checks=use_postgres,
+            ssl_require=_postgres_ssl_required(database_url),
+        )
+    }
+elif DEBUG:
     DATABASES = {
         'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': BASE_DIR / 'db.sqlite3',
         }
     }
 else:
     DATABASES = {
-
         'default': {
-
             'ENGINE': 'django.db.backends.postgresql',
-            'NAME': os.getenv('DB_NAME'),
-            'USER': os.getenv('DB_USER'),
-            'PASSWORD': os.getenv('DB_PASSWORD'),
-            'HOST': os.getenv('DB_HOST'),
-            'PORT': os.getenv('DB_PORT'),
-
+            'NAME': os.getenv('DB_NAME') or '',
+            'USER': os.getenv('DB_USER') or '',
+            'PASSWORD': os.getenv('DB_PASSWORD') or '',
+            'HOST': os.getenv('DB_HOST') or '',
+            'PORT': os.getenv('DB_PORT') or '5432',
         }
-
     }
 
 # Password validation
@@ -141,7 +191,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/4.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.1/ref/settings/#default-auto-field
@@ -150,8 +201,24 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 AUTH_USER_MODEL = 'accounts.User'
 
-#AWS S3 configuration
-if not DEBUG:
+
+def _aws_storage_configured():
+    return all(
+        (os.getenv(name) or '').strip()
+        for name in (
+            'AWS_ACCESS_KEY_ID',
+            'AWS_SECRET_ACCESS_KEY',
+            'AWS_STORAGE_BUCKET_NAME',
+        )
+    )
+
+
+# S3 is optional. Without credentials, production serves static files from
+# STATIC_ROOT with WhiteNoise. User uploads still use the local media folder,
+# which does not survive a Render restart or spin-down.
+USE_S3 = (not DEBUG) and _aws_storage_configured()
+
+if USE_S3:
     AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
     AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
     AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME')
@@ -169,13 +236,41 @@ if not DEBUG:
             "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
         },
     }
+elif not DEBUG:
+    STORAGES = {
+        "default": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+        },
+        "staticfiles": {
+            "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+        },
+    }
+
+# Render terminates TLS at the edge and forwards plain HTTP. Trust the
+# forwarded protocol so CSRF and secure cookies see the original HTTPS request.
+# Do not redirect HTTP to HTTPS inside Django: Render health checks are HTTP.
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
+
+def _env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == '':
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = os.environ.get('EMAIL_HOST', '')
-EMAIL_PORT = int(os.environ.get('EMAIL_PORT', 587))
+EMAIL_PORT = _env_int('EMAIL_PORT', 587)
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() != 'false'
